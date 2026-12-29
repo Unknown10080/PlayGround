@@ -1,6 +1,7 @@
 import React, {useEffect,useRef,useState} from 'react';
 import {createRoot} from 'react-dom/client';
 import * as THREE from 'three';
+import * as ort from 'onnxruntime-web';
 import {MapPin,Car,Footprints,Volume2,Settings,ChevronUp,ChevronDown,ChevronLeft,ChevronRight} from 'lucide-react';
 import './style.css';
 
@@ -47,6 +48,31 @@ function App(){
   function canvasTexture(draw,size=256){
    const c=document.createElement('canvas');c.width=c.height=size;const x=c.getContext('2d');draw(x,size);const t=new THREE.CanvasTexture(c);t.wrapS=t.wrapT=THREE.RepeatWrapping;t.colorSpace=THREE.SRGBColorSpace;return t;
   }
+  let aiSession=null;
+  async function initAiTextures(){
+   try{
+    ort.env.wasm.wasmPaths='/models/';
+    aiSession=await ort.InferenceSession.create('/models/2xAoMR_mosr.onnx',{executionProviders:['wasm'],graphOptimizationLevel:'all'});
+    console.log('AI texture upscaler ready');
+   }catch(error){console.warn('AI texture upscaler unavailable:',error)}
+  }
+  async function upscaleTexture(texture){
+   if(!aiSession)return texture;
+   const inputCanvas=document.createElement('canvas');inputCanvas.width=inputCanvas.height=256;
+   const inputContext=inputCanvas.getContext('2d',{willReadFrequently:true});
+   inputContext.drawImage(texture.image,0,0,256,256);
+   const pixels=inputContext.getImageData(0,0,256,256).data;
+   const input=new Float32Array(3*256*256);
+   for(let i=0;i<256*256;i++){input[i]=pixels[i*4]/255;input[256*256+i]=pixels[i*4+1]/255;input[2*256*256+i]=pixels[i*4+2]/255}
+   const tensor=new ort.Tensor('float32',input,[1,3,256,256]);
+   const result=await aiSession.run({[aiSession.inputNames[0]]:tensor});
+   const output=result[aiSession.outputNames[0]].data;
+   const outputCanvas=document.createElement('canvas');outputCanvas.width=outputCanvas.height=512;
+   const outputContext=outputCanvas.getContext('2d');const image=outputContext.createImageData(512,512);
+   for(let i=0;i<512*512;i++){const offset=i*4;image.data[offset]=output[i]*255;image.data[offset+1]=output[512*512+i]*255;image.data[offset+2]=output[2*512*512+i]*255;image.data[offset+3]=255}
+   outputContext.putImageData(image,0,0);
+   const enhanced=new THREE.CanvasTexture(outputCanvas);enhanced.wrapS=enhanced.wrapT=THREE.RepeatWrapping;enhanced.colorSpace=THREE.SRGBColorSpace;enhanced.repeat.copy(texture.repeat);enhanced.anisotropy=renderer.capabilities.getMaxAnisotropy();enhanced.needsUpdate=true;return enhanced;
+  }
   const grassTex=canvasTexture((x,s)=>{x.fillStyle='#648d4f';x.fillRect(0,0,s,s);for(let i=0;i<650;i++){const g=65+Math.random()*55;x.fillStyle=`rgb(${g*.65},${g*1.25},${g*.55})`;x.fillRect(Math.random()*s,Math.random()*s,1+Math.random()*2,2+Math.random()*3)}});
   grassTex.repeat.set(24,24);
   const asphaltTex=canvasTexture((x,s)=>{x.fillStyle='#35393a';x.fillRect(0,0,s,s);for(let i=0;i<1700;i++){const v=48+Math.random()*45;x.fillStyle=`rgb(${v},${v},${v})`;x.fillRect(Math.random()*s,Math.random()*s,1,1)}});
@@ -75,6 +101,21 @@ function App(){
   // trees
   function tree(x,z){const trunk=new THREE.Mesh(new THREE.CylinderGeometry(.32,.48,3.2,12),mat('#67442e',1));trunk.position.set(x,1.6,z);trunk.castShadow=true;scene.add(trunk);const crown=new THREE.Mesh(new THREE.IcosahedronGeometry(2.55,2),mat('#477d45',.95));crown.position.set(x,4.15,z);crown.scale.set(.9,1.15,.9);crown.castShadow=true;scene.add(crown);const shade=new THREE.Mesh(new THREE.IcosahedronGeometry(1.55,2),mat('#5b934f',1));shade.position.set(x-.8,4.7,z-.35);shade.castShadow=true;scene.add(shade)}
   for(let i=0;i<70;i++){let x=((i*47)%230)-115,z=((i*73)%230)-115;if(Math.abs(x)>12&&Math.abs(z)>12&&!(Math.abs(x)<24&&Math.abs(z)>95))tree(x,z)}
+  initAiTextures().then(async()=>{
+   try{
+    const enhancedGrass=await upscaleTexture(grassTex);
+    const enhancedAsphalt=await upscaleTexture(asphaltTex);
+    const enhancedBrick=await upscaleTexture(brickTex);
+    scene.traverse(object=>{
+     if(!object.isMesh||!object.material?.map)return;
+     if(object===ground)object.material.map=enhancedGrass;
+     else if(object.material.map===asphaltTex)object.material.map=enhancedAsphalt;
+     else if(object.material.map===brickTex)object.material.map=enhancedBrick;
+     object.material.needsUpdate=true;
+    });
+    ground.material.needsUpdate=true;
+   }catch(error){console.warn('Could not apply AI textures:',error)}
+  });
   // cars
   const cars=[];
   function roundedBox(width,height,depth,radius){const w=width/2-radius,h=height/2-radius,s=new THREE.Shape();s.moveTo(-w,-h-radius);s.lineTo(w,-h-radius);s.quadraticCurveTo(w+radius,-h-radius,w+radius,-h);s.lineTo(w+radius,h);s.quadraticCurveTo(w+radius,h+radius,w,h+radius);s.lineTo(-w,h+radius);s.quadraticCurveTo(-w-radius,h+radius,-w-radius,h);s.lineTo(-w-radius,-h);s.quadraticCurveTo(-w-radius,-h-radius,-w,-h-radius);const g=new THREE.ExtrudeGeometry(s,{depth:depth-radius*2,bevelEnabled:true,bevelSegments:3,steps:1,bevelSize:radius*.45,bevelThickness:radius*.45,curveSegments:4});g.translate(0,0,-(depth-radius*2)/2);return g}
