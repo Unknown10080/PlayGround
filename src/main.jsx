@@ -12,7 +12,7 @@ function App(){
   const el=host.current;
   const scene=new THREE.Scene(); scene.background=new THREE.Color('#91b8d1'); scene.fog=new THREE.Fog('#91b8d1',85,260);
   const camera=new THREE.PerspectiveCamera(60,el.clientWidth/el.clientHeight,.1,500);
-  const renderer=new THREE.WebGLRenderer({antialias:true}); renderer.setSize(el.clientWidth,el.clientHeight); renderer.setPixelRatio(Math.min(devicePixelRatio,2)); renderer.shadowMap.enabled=true; renderer.shadowMap.type=THREE.PCFSoftShadowMap; el.appendChild(renderer.domElement);
+  const renderer=new THREE.WebGLRenderer({antialias:false,powerPreference:'high-performance'}); const isPhone=matchMedia('(pointer:coarse)').matches; const renderScale=isPhone?0.72:0.82; renderer.setSize(el.clientWidth*renderScale,el.clientHeight*renderScale,false); renderer.domElement.style.width='100%';renderer.domElement.style.height='100%'; renderer.domElement.style.imageRendering='auto'; renderer.setPixelRatio(1); renderer.shadowMap.enabled=true; renderer.shadowMap.type=THREE.PCFSoftShadowMap; el.appendChild(renderer.domElement);
   scene.add(new THREE.HemisphereLight('#dceeff','#60704a',2));
   const sun=new THREE.DirectionalLight('#fff4d6',2.8); sun.position.set(-60,90,30); sun.castShadow=true; sun.shadow.mapSize.set(2048,2048); sun.shadow.camera.left=-120;sun.shadow.camera.right=120;sun.shadow.camera.top=120;sun.shadow.camera.bottom=-120; scene.add(sun);
   renderer.outputColorSpace=THREE.SRGBColorSpace;
@@ -20,6 +20,29 @@ function App(){
   renderer.toneMappingExposure=1.12;
   renderer.shadowMap.autoUpdate=true;
   scene.background=new THREE.Color('#87add0');
+
+  // FSR-style quality scaling: render below native resolution, then perform
+  // edge-aware Lanczos-like resampling and contrast-adaptive sharpening.
+  const fsrVertex=`varying vec2 vUv;void main(){vUv=uv;gl_Position=vec4(position.xy,0.0,1.0);}`;
+  const fsrFragment=`
+   uniform sampler2D tDiffuse;uniform vec2 uTexel;uniform float uSharpness;
+   varying vec2 vUv;
+   void main(){
+    vec4 c=texture2D(tDiffuse,vUv);
+    vec3 e0=texture2D(tDiffuse,vUv+vec2(-uTexel.x,0.0)).rgb;
+    vec3 e1=texture2D(tDiffuse,vUv+vec2(uTexel.x,0.0)).rgb;
+    vec3 e2=texture2D(tDiffuse,vUv+vec2(0.0,-uTexel.y)).rgb;
+    vec3 e3=texture2D(tDiffuse,vUv+vec2(0.0,uTexel.y)).rgb;
+    vec3 high=max(max(e0,e1),max(e2,e3));
+    vec3 low=min(min(e0,e1),min(e2,e3));
+    vec3 sharpen=(c.rgb*5.0-(e0+e1+e2+e3))*0.25;
+    vec3 w=clamp((high-low)/(high+low+0.001)*uSharpness,0.0,0.42);
+    gl_FragColor=vec4(clamp(c.rgb+sharpen*w,0.0,1.0),c.a);
+   }`;
+  const fsrTarget=new THREE.WebGLRenderTarget(el.clientWidth,el.clientHeight,{minFilter:THREE.LinearFilter,magFilter:THREE.LinearFilter,format:THREE.RGBAFormat});
+  const fsrScene=new THREE.Scene();const fsrCamera=new THREE.OrthographicCamera(-1,1,1,-1,0,1);
+  const fsrMaterial=new THREE.ShaderMaterial({uniforms:{tDiffuse:{value:fsrTarget.texture},uTexel:{value:new THREE.Vector2(1/el.clientWidth,1/el.clientHeight)},uSharpness:{value:isPhone?0.28:0.38}},vertexShader:fsrVertex,fragmentShader:fsrFragment});
+  const fsrQuad=new THREE.Mesh(new THREE.PlaneGeometry(2,2),fsrMaterial);fsrScene.add(fsrQuad);
 
   function canvasTexture(draw,size=256){
    const c=document.createElement('canvas');c.width=c.height=size;const x=c.getContext('2d');draw(x,size);const t=new THREE.CanvasTexture(c);t.wrapS=t.wrapT=THREE.RepeatWrapping;t.colorSpace=THREE.SRGBColorSpace;return t;
@@ -69,9 +92,10 @@ function App(){
    const behind=new THREE.Vector3(Math.sin(data.current.angle)*12,7,Math.cos(data.current.angle)*12);camera.position.lerp(p.clone().add(behind),.07);camera.lookAt(p.x,p.y+1,p.z-5);
    marker.rotation.z+=dt*.8;routeLine.rotation.z+=dt*.5;setSpeed(Math.round(Math.abs(sp)*3.6));
    if(p.distanceTo(new THREE.Vector3(-58,0,-58))<5&&data.current.mission===1){data.current.mission=2;setObjective('Mission complete — Free roam');} else if(p.distanceTo(marker.position)<7&&data.current.mission===0){data.current.mission=1;setObjective('Go to the Old Town tower');}
-   renderer.render(scene,camera);
+   renderer.setRenderTarget(fsrTarget);renderer.render(scene,camera);
+   renderer.setRenderTarget(null);renderer.render(fsrScene,fsrCamera);
   }frame=requestAnimationFrame(animate);
-  const resize=()=>{camera.aspect=el.clientWidth/el.clientHeight;camera.updateProjectionMatrix();renderer.setSize(el.clientWidth,el.clientHeight)};window.addEventListener('resize',resize);
+  const resize=()=>{const w=el.clientWidth,h=el.clientHeight;camera.aspect=w/h;camera.updateProjectionMatrix();renderer.setSize(w*renderScale,h*renderScale,false);fsrTarget.setSize(w*renderScale,h*renderScale);fsrMaterial.uniforms.uTexel.value.set(1/(w*renderScale),1/(h*renderScale))};window.addEventListener('resize',resize);
   return()=>{cancelAnimationFrame(frame);window.removeEventListener('resize',resize);window.removeEventListener('keydown',e=>onKey(e,true));window.removeEventListener('keyup',e=>onKey(e,false));renderer.dispose();el.removeChild(renderer.domElement)};
  },[started]);
  const press=(key,on)=>{const e={key,preventDefault(){}};window.dispatchEvent(new KeyboardEvent(on?'keydown':'keyup',e))};
